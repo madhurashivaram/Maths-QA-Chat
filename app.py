@@ -1,13 +1,10 @@
 import os
 import numexpr
-import streamlit as st
+import gradio as gr
 from langchain_core.tools import tool
 from langchain_core.messages import HumanMessage, AIMessage
 from langgraph.prebuilt import create_react_agent
-
-# LLM Imports (Choose OpenAI or Hugging Face)
 from langchain_openai import ChatOpenAI
-# from langchain_huggingface import ChatHuggingFace, HuggingFaceEndpoint
 
 # ==========================================
 # 1. DEFINE THE MATH TOOL
@@ -30,18 +27,8 @@ tools = [calculator]
 # ==========================================
 # 2. INITIALIZE THE LLM & AGENT
 # ==========================================
-def get_agent():
-    # --- OPTION A: OpenAI (Recommended for reliable tool calling) ---
-    llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
-
-    # --- OPTION B: Hugging Face (Uncomment to use instead of OpenAI) ---
-    # endpoint = HuggingFaceEndpoint(
-    #     repo_id="Qwen/Qwen2.5-72B-Instruct",
-    #     task="text-generation",
-    #     max_new_tokens=512,
-    #     temperature=0.01,
-    # )
-    # llm = ChatHuggingFace(llm=endpoint)
+def get_agent(api_key: str):
+    llm = ChatOpenAI(model="gpt-4o-mini", temperature=0, api_key=api_key)
 
     system_prompt = (
         "You are an expert Math Tutor AI. Your job is to solve math word problems step-by-step.\n"
@@ -56,160 +43,135 @@ def get_agent():
         "6. Clearly state the **Final Answer** at the end."
     )
 
-    agent = create_react_agent(llm, tools=tools, prompt=system_prompt)
-    return agent
+    return create_react_agent(llm, tools=tools, prompt=system_prompt)
 
 # ==========================================
-# 3. STREAMLIT UI & SESSION STATE SETUP
+# 3. CHAT & STATE HANDLER
 # ==========================================
-st.set_page_config(page_title="Step-by-Step Math Solver", page_icon="🧮", layout="wide")
-st.title("🧮 AI Math Problem Solver (Agent + Session State)")
+def solve_math(user_message, api_key, chat_history, lc_history):
+    if not user_message.strip():
+        return "", chat_history, lc_history, ""
 
-# Initialize Session State variables:
-# 1. 'messages': Stores chat UI items including step-by-step tool calls
-if "messages" not in st.session_state:
-    st.session_state.messages = [
-        {
-            "role": "assistant",
-            "content": "Hello! Enter a math word problem below (or pick one from the sidebar) and I will solve it step-by-step.",
-            "steps": []
-        }
-    ]
+    # Check UI input first, fallback to Hugging Face Space Secret if set
+    active_key = api_key.strip() if api_key else os.environ.get("OPENAI_API_KEY", "")
+    if not active_key:
+        chat_history.append({"role": "user", "content": user_message})
+        chat_history.append({"role": "assistant", "content": "⚠️ Please enter your OpenAI API Key in the configuration panel first."})
+        return "", chat_history, lc_history, "No API Key provided."
 
-# 2. 'lc_history': Stores clean LangChain HumanMessage/AIMessage objects for Agent memory
-if "lc_history" not in st.session_state:
-    st.session_state.lc_history = []
+    lc_history.append(HumanMessage(content=user_message))
+    prev_msg_count = len(lc_history)
 
-# 3. 'qa_history': Stores structured pairs of {question, answer} for the sidebar log
-if "qa_history" not in st.session_state:
-    st.session_state.qa_history = []
+    try:
+        agent = get_agent(active_key)
+        response = agent.invoke({"messages": lc_history})
+        new_messages = response["messages"][prev_msg_count:]
+        final_reply = response["messages"][-1].content
 
-# Sidebar for API Keys, Test Suite, and Stored Q&A History
-with st.sidebar:
-    st.header("🔑 API Configuration")
-    api_key = st.text_input("Enter OpenAI API Key:", type="password")
-    if api_key:
-        os.environ["OPENAI_API_KEY"] = api_key
+        # Extract step-by-step tool calls
+        steps_log = []
+        step_counter = 1
+        for step in new_messages:
+            if step.type == "ai" and step.tool_calls:
+                for tc in step.tool_calls:
+                    steps_log.append(f"**Step {step_counter} → Tool Called:** `{tc['name']}({tc['args']})`")
+                    step_counter += 1
+            elif step.type == "tool":
+                steps_log.append(f"**Result:** `{step.content}`")
 
-    st.divider()
-    st.header("🧪 Task 1 Test Suite")
-    st.caption("Run tests 1–5 individually, then run Test 6 right after Test 5 to verify Session State memory!")
-    
-    test_problems = {
-        "1. Arithmetic Word Problem #1": "A bakery makes 48 cupcakes in the morning and 36 in the afternoon. If they sell them in boxes of 6, how many full boxes can they make?",
-        "2. Arithmetic Word Problem #2": "Sarah has $150. She buys 3 books for $18 each and a backpack for $45. How much money does she have left?",
-        "3. Percentage Problem": "A laptop originally costs $1,200. It is on sale for 25% off, and there is an 8% sales tax applied to the discounted price. What is the final price?",
-        "4. Simple Algebra": "If 5 times a number decreased by 7 equals 38, what is the number?",
-        "5. Complex Algebra (Base Q)": "A rectangular garden has a length that is 4 meters more than twice its width. If the perimeter of the garden is 56 meters, find the width and the length of the garden.",
-        "6. 🔗 Follow-Up (Run after #5)": "Using the width and length of that same garden from the previous question, what is its total area? And if fencing costs $15 per meter, how much will it cost to fence the entire perimeter?"
-    }
+        formatted_steps = "\n\n".join(steps_log) if steps_log else "No external calculator tool calls required for this turn."
+        lc_history.append(AIMessage(content=final_reply))
 
-    selected_test = None
-    for label, prompt_text in test_problems.items():
-        if st.button(label, use_container_width=True):
-            selected_test = prompt_text
+    except Exception as e:
+        final_reply = f"❌ Error running agent: {str(e)}"
+        formatted_steps = "Execution failed."
 
-    st.divider()
-    
-    # Display Stored Q&A Log from st.session_state.qa_history
-    st.header(f"🗂️ Stored Q&A Log ({len(st.session_state.qa_history)})")
-    if st.session_state.qa_history:
-        for idx, item in enumerate(st.session_state.qa_history, start=1):
-            with st.expander(f"Q{idx}: {item['question'][:35]}..."):
-                st.markdown(f"**Question:** {item['question']}")
-                st.markdown(f"**Answer:** {item['answer']}")
-    else:
-        st.caption("No questions solved yet.")
+    chat_history.append({"role": "user", "content": user_message})
+    chat_history.append({"role": "assistant", "content": final_reply})
 
-    st.divider()
-    if st.button("🗑️ Clear Session State", use_container_width=True):
-        st.session_state.messages = [
-            {
-                "role": "assistant",
-                "content": "Session cleared! Enter a new math word problem below.",
-                "steps": []
-            }
-        ]
-        st.session_state.lc_history = []
-        st.session_state.qa_history = []
-        st.rerun()
+    return "", chat_history, lc_history, formatted_steps
+
+def clear_session():
+    initial_msg = [{"role": "assistant", "content": "Session cleared! Enter a new math word problem below."}]
+    return initial_msg, [], "Cleared."
 
 # ==========================================
-# 4. RENDER FULL CONVERSATION & STEP-BY-STEP HISTORY
+# 4. GRADIO UI LAYOUT
 # ==========================================
-for msg in st.session_state.messages:
-    with st.chat_message(msg["role"]):
-        st.markdown(msg["content"])
-        # Permanently render the Agent's step-by-step tool calls for every message
-        if msg.get("steps"):
-            with st.expander("🔍 View Agent Step-by-Step Tool Calls", expanded=False):
-                for step_info in msg["steps"]:
-                    if step_info["type"] == "tool_call":
-                        st.code(f"Step {step_info['step_num']} → Tool Called: {step_info['name']}({step_info['args']})", language="python")
-                    elif step_info["type"] == "tool_output":
-                        st.info(f"Result: {step_info['content']}")
+TEST_PROBLEMS = {
+    "1. Arithmetic Word Problem #1": "A bakery makes 48 cupcakes in the morning and 36 in the afternoon. If they sell them in boxes of 6, how many full boxes can they make?",
+    "2. Arithmetic Word Problem #2": "Sarah has $150. She buys 3 books for $18 each and a backpack for $45. How much money does she have left?",
+    "3. Percentage Problem": "A laptop originally costs $1,200. It is on sale for 25% off, and there is an 8% sales tax applied to the discounted price. What is the final price?",
+    "4. Simple Algebra": "If 5 times a number decreased by 7 equals 38, what is the number?",
+    "5. Complex Algebra (Base Q)": "A rectangular garden has a length that is 4 meters more than twice its width. If the perimeter of the garden is 56 meters, find the width and the length of the garden.",
+    "6. 🔗 Follow-Up (Run after #5)": "Using the width and length of that same garden from the previous question, what is its total area? And if fencing costs $15 per meter, how much will it cost to fence the entire perimeter?"
+}
 
-# ==========================================
-# 5. HANDLE NEW USER INPUT & UPDATE STATE
-# ==========================================
-user_input = st.chat_input("Type your math problem or a follow-up question here...")
-prompt_to_run = selected_test if selected_test else user_input
+with gr.Blocks(title="Step-by-Step Math Solver") as demo:
+    gr.Markdown("# 🧮 AI Math Problem Solver (LangGraph Agent + Gradio)")
 
-if prompt_to_run:
-    if not os.environ.get("OPENAI_API_KEY"):
-        st.error("⚠️ Please enter your OpenAI API Key in the sidebar first.")
-        st.stop()
+    # Session State variables (isolated per browser user)
+    lc_history_state = gr.State([])
 
-    # 1. Append user message to UI state and LangChain memory
-    st.session_state.messages.append({"role": "user", "content": prompt_to_run, "steps": []})
-    st.session_state.lc_history.append(HumanMessage(content=prompt_to_run))
-    
-    with st.chat_message("user"):
-        st.markdown(prompt_to_run)
+    with gr.Row():
+        # Left Sidebar Equivalent
+        with gr.Column(scale=1):
+            gr.Markdown("### 🔑 API Configuration")
+            api_key_input = gr.Textbox(
+                label="OpenAI API Key",
+                placeholder="sk-...",
+                type="password"
+            )
 
-    # 2. Invoke the Agent with full conversation history
-    with st.chat_message("assistant"):
-        with st.spinner("Analyzing context and calculating step-by-step..."):
-            agent = get_agent()
-            # Track where new messages start so we only extract tool calls for the current turn
-            prev_msg_count = len(st.session_state.lc_history)
-            
-            response = agent.invoke({"messages": st.session_state.lc_history})
-            new_messages = response["messages"][prev_msg_count:]
-            
-            final_reply = response["messages"][-1].content
+            gr.Markdown("### 🧪 Test Suite")
+            gr.Markdown("*Click a test button to populate the input box, or run #5 then #6 to test memory.*")
+            test_buttons = []
+            for label, prompt_text in TEST_PROBLEMS.items():
+                btn = gr.Button(label, size="sm")
+                test_buttons.append((btn, prompt_text))
 
-            # Extract step-by-step tool calls and tool results from this turn
-            recorded_steps = []
-            step_counter = 1
-            for step in new_messages:
-                if step.type == "ai" and step.tool_calls:
-                    for tc in step.tool_calls:
-                        recorded_steps.append({
-                            "type": "tool_call",
-                            "step_num": step_counter,
-                            "name": tc["name"],
-                            "args": tc["args"]
-                        })
-                        step_counter += 1
-                elif step.type == "tool":
-                    recorded_steps.append({
-                        "type": "tool_output",
-                        "content": step.content
-                    })
+            clear_btn = gr.Button("🗑️ Clear Session State", variant="stop")
 
-    # 3. Save everything into Session State so it persists across reruns
-    st.session_state.lc_history.append(AIMessage(content=final_reply))
-    st.session_state.messages.append({
-        "role": "assistant",
-        "content": final_reply,
-        "steps": recorded_steps
-    })
-    st.session_state.qa_history.append({
-        "question": prompt_to_run,
-        "answer": final_reply
-    })
-    
-    # Rerun cleanly so both the main chat (with steps) and sidebar Q&A log render together
-    st.rerun()
+        # Main Chat Area
+        with gr.Column(scale=3):
+            chatbot = gr.Chatbot(
+                value=[{"role": "assistant", "content": "Hello! Enter a math word problem below (or pick one from the left panel) and I will solve it step-by-step."}],
+                height=450
+            )
+            with gr.Accordion("🔍 View Latest Agent Step-by-Step Tool Calls", open=False):
+                tool_steps_display = gr.Markdown("No calculations run yet.")
+
+            with gr.Row():
+                msg_input = gr.Textbox(
+                    placeholder="Type your math problem or a follow-up question here...",
+                    show_label=False,
+                    scale=4
+                )
+                send_btn = gr.Button("Solve", variant="primary", scale=1)
+
+    # Wire up Test Suite buttons to fill the textbox
+    for btn, prompt_text in test_buttons:
+        btn.click(fn=lambda p=prompt_text: p, inputs=None, outputs=msg_input)
+
+    # Wire up Send button and Enter key
+    send_btn.click(
+        fn=solve_math,
+        inputs=[msg_input, api_key_input, chatbot, lc_history_state],
+        outputs=[msg_input, chatbot, lc_history_state, tool_steps_display]
+    )
+    msg_input.submit(
+        fn=solve_math,
+        inputs=[msg_input, api_key_input, chatbot, lc_history_state],
+        outputs=[msg_input, chatbot, lc_history_state, tool_steps_display]
+    )
+
+    # Wire up Clear button
+    clear_btn.click(
+        fn=clear_session,
+        inputs=None,
+        outputs=[chatbot, lc_history_state, tool_steps_display]
+    )
+
+if __name__ == "__main__":
+    demo.launch()
 
